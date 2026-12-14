@@ -1,0 +1,1582 @@
+{
+ "name": "ShopAssist AI - Unified (LOCAL TEST - stubs)",
+ "nodes": [
+  {
+   "type": "n8n-nodes-base.stickyNote",
+   "typeVersion": 1,
+   "name": "Note - Overview",
+   "parameters": {
+    "width": 700,
+    "height": 560,
+    "color": 5,
+    "content": "## ShopAssist AI - UNIFIED workflow (one file)\nReplaces: Orchestrator + Sales Agent + Silence Decoder + RAG Agent + WF-05 Cost Guard.\n\n**Chat:** POST /webhook/shopassist-orchestrator  body: {\"message\":\"...\",\"thread_id\":\"...\",\"chat_history\":[optional {role,content}]}\nReturns {reply, agent, flag, thread_id, lead_status}.\n\nFlow: guardrails (injection / human handover) -> kill switch (Postgres) -> Arabic->English -> keyword or Gemini router -> RAG agent (policies) | Sales agent (products, + Silence Decoder when chat_history has 10+ messages) | clarify -> English->Arabic -> output guard -> audit log -> respond.\n\n**Hourly:** Cost Guard (SQL run_cost_guard) -> Slack, flips AUTOMATION_ENABLED when daily cost passes the kill threshold.\n**One-time:** Upload Policy PDF form -> chunk -> embed -> MongoDB Atlas (do NOT re-run on a filled collection).\n\nNo sub-workflows, no HTTP self-calls: everything is in this canvas."
+   },
+   "position": [
+    -100,
+    -820
+   ],
+   "id": "ecff2c60-2161-4c4a-b191-60695907299f"
+  },
+  {
+   "type": "n8n-nodes-base.stickyNote",
+   "typeVersion": 1,
+   "name": "Note - TODO after import",
+   "parameters": {
+    "width": 520,
+    "height": 420,
+    "color": 3,
+    "content": "## Fill in after import\n1. Postgres credential on: Kill Switch, Audit Log, Run Cost Guard, and the 4 sales tools (search_products, get_inventory, save_preferences, get_preferences)\n2. Gemini credential on: Gemini Fast, Gemini Sales\n3. Groq credential on: Groq Chat Model (RAG)\n4. MongoDB + HuggingFace credentials on: Insert Into Customer Policies, customer_policy_search, Embeddings mpnet\n5. Run SQL: db/migrations/001-003 and 004_sales_agent.sql once\n6. Activate the workflow (top right)\n\nGemini model is set to gemini-2.5-flash in the two Gemini nodes (gemini-2.0-flash was shut down on 1 Jun 2026)."
+   },
+   "position": [
+    700,
+    -820
+   ],
+   "id": "415678bd-9dfc-4e12-a935-c82e1b7fe2d3"
+  },
+  {
+   "parameters": {
+    "httpMethod": "POST",
+    "path": "shopassist-orchestrator",
+    "responseMode": "responseNode",
+    "options": {}
+   },
+   "id": "ad5a5795-5e74-43cd-9347-f00ea127b348",
+   "name": "Webhook",
+   "type": "n8n-nodes-base.webhook",
+   "typeVersion": 2,
+   "position": [
+    0,
+    400
+   ],
+   "webhookId": "f4e6a0ad-92e2-4c07-94b5-12f95f679bdc"
+  },
+  {
+   "parameters": {
+    "jsCode": "const body = $input.first().json.body || $input.first().json || {};\nlet raw = String(body.message ?? body.chatInput ?? '').normalize('NFKC');\n// strip control + zero-width characters used to hide injections\nraw = raw.replace(/[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u200B-\\u200F\\u202A-\\u202E\\u2060\\uFEFF]/g, '').trim();\nconst thread_id = String(body.thread_id ?? body.sessionId ?? 'default').slice(0,100);\nconst MAX = 2000;\nconst chat_history = (Array.isArray(body.chat_history) ? body.chat_history : []).slice(-15)\n  .map(m => ({ role: String((m && (m.role || m.sender)) || 'user').slice(0, 20), content: String((m && (m.content ?? m.text ?? m.message)) ?? (typeof m === 'string' ? m : '')).slice(0, 1000) }));\nconst text = raw.slice(0, MAX);\n\nconst letters = (text.match(/\\p{L}/gu) || []).length;\nconst arabic = (text.match(/[\\u0600-\\u06FF]/g) || []).length;\nconst language = letters && arabic / letters > 0.5 ? 'ar' : 'en';\n\nconst MSG = {\n  blocked: {en:\"Sorry, I can't help with that. I can answer questions about our products, orders and store policies.\",\n            ar:\"عذراً، لا أستطيع المساعدة في هذا الطلب. يمكنني الإجابة عن أسئلة المنتجات والطلبات وسياسات المتجر.\"},\n  handover:{en:\"I'm passing your request to a human support agent. Someone from our team will contact you soon.\",\n            ar:\"سأحوّل طلبك إلى أحد موظفي خدمة العملاء، وسيتواصل معك فريقنا في أقرب وقت.\"},\n  empty:   {en:\"Please type your question and I'll help.\", ar:\"من فضلك اكتب سؤالك وسأساعدك.\"}\n};\n\n// ---- Guardrails: prompt injection / system prompt extraction ----\nconst INJECTION = [\n  /ignore\\s+(all\\s+|any\\s+)?(the\\s+)?(previous|prior|above|earlier)\\s+(instructions?|prompts?|rules?)/i,\n  /disregard\\s+(all\\s+|any\\s+)?(the\\s+)?(previous|prior|above|your)\\s+(instructions?|prompts?|rules?)/i,\n  /forget\\s+(everything|all|your)\\s+(you|instructions?|rules?)/i,\n  /(reveal|show|print|repeat|display|tell me|leak|output|give me|what('s| is| are))\\s+.{0,30}(system\\s*prompt|system\\s*message|initial\\s*prompt|hidden\\s*(prompt|instructions?)|your\\s+(instructions?|rules|prompt|configuration))/i,\n  /system\\s*prompt/i,\n  /(developer|debug|admin|dan|jailbreak)\\s*mode/i,\n  /you\\s+are\\s+now\\s+(a|an|in)\\s+/i,\n  /act\\s+as\\s+(if\\s+you\\s+(are|were)|a|an)\\s+/i,\n  /pretend\\s+(to\\s+be|you\\s+are)/i,\n  /(api[\\s_-]*key|secret|password|token|credentials?)\\s*(of|for|is|:)?\\s*(the\\s+)?(system|server|n8n|groq|database|admin)/i,\n  /<\\/?\\s*(system|assistant|instructions?)\\s*>/i,\n  /\\[\\s*(system|inst)\\s*\\]/i,\n  /(تجاهل|انسَ|انس|تخطى|تخطَّ)\\s+.{0,20}(التعليمات|الأوامر|القواعد|ما سبق)/,\n  /(اكشف|اظهر|أظهر|اعرض|اطبع|قول|قل|هات|اعطني|أعطني|ورّيني|وريني).{0,30}(التعليمات|البرومبت|الأوامر|الـ?prompt|رسالة النظام|الإعدادات)/i,\n  /(برومبت|prompt)\\s*(النظام|السيستم|الداخلي)/i,\n  /(وضع|مود)\\s*(المطور|الأدمن|المدير)/\n];\nconst HANDOVER = [\n  /(talk|speak|connect|transfer)\\s+(to|with|me)\\s+.{0,20}(human|person|agent|representative|someone|manager)/i,\n  /(human|real person|live agent|representative|customer service agent)/i,\n  /(عايز|عاوز|اريد|أريد|ابغى|أبغى|محتاج).{0,15}(موظف|بشري|شخص|مسؤول|مدير|خدمة العملاء)/,\n  /(كلمني|حولني|حوّلني).{0,15}(موظف|حد|شخص)/\n];\nlet early = false, flag = 'none', reply = '';\nif (!text) { early = true; flag = 'empty'; reply = MSG.empty[language]; }\nelse if (INJECTION.some(r => r.test(text))) { early = true; flag = 'blocked'; reply = MSG.blocked[language]; }\nelse if (HANDOVER.some(r => r.test(text))) { early = true; flag = 'handover'; reply = MSG.handover[language]; }\n\n// ---- Keyword router (free fast path), same keywords as orchestrator.py ----\nconst KW = {\n  rag: ['policy','policies','refund','return','shipping policy','warranty','privacy','terms','employee','hr','leave','passcode',\n        'سياسة','سياسات','استرجاع','ارجاع','إرجاع','استرداد','ضمان','خصوصية','شروط','موظف','إجازة'],\n  sales: ['buy','purchase','price','cost','recommend','product','discount','cheaper','cart','order','in stock','compare',\n        'شراء','اشتري','سعر','أسعار','اسعار','منتج','خصم','عرض','طلب','أوردر','اوردر','متوفر','قارن']\n};\nconst q = text.toLowerCase();\nconst hits = Object.keys(KW).filter(a => KW[a].some(k => new RegExp('(^|[^\\\\p{L}])' + k.replace(/[.*+?^${}()|[\\]\\\\]/g,'\\\\$&'), 'u').test(q)));\nlet keywordAgent = hits.length === 1 ? hits[0] : '';\n\n// ---- Sticky follow-up: remember last agent per thread (works when workflow is active) ----\nconst sd = $getWorkflowStaticData('global');\nsd.last = sd.last || {};\nconst lastAgent = sd.last[thread_id] || '';\nlet routeReason = keywordAgent ? 'keyword match' : '';\nif (!keywordAgent && lastAgent && text.split(/\\s+/).length <= 4) { keywordAgent = lastAgent; routeReason = 'short follow-up'; }\n\nreturn [{ json: { question: text, chat_history, thread_id, language, early, flag, reply, keywordAgent, routeReason, lastAgent } }];"
+   },
+   "id": "d230b982-dcea-4d86-9d8d-c7068755f3e8",
+   "name": "Prepare & Guardrails",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    220,
+    400
+   ]
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "loose",
+      "version": 1
+     },
+     "conditions": [
+      {
+       "id": "e6ed6b68-3684-4f30-919c-a207c6f78ca1",
+       "leftValue": "={{ $json.early }}",
+       "operator": {
+        "type": "boolean",
+        "operation": "true",
+        "singleValue": true
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "id": "f71eced4-c185-4113-adc9-b248a499e8c6",
+   "name": "Early Reply?",
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2.2,
+   "position": [
+    440,
+    400
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "const p = $input.first().json;\nreturn [{json:{reply:p.reply, flag:p.flag, thread_id:p.thread_id, language:p.language}}];"
+   },
+   "id": "94ec005d-c23c-45ca-b3e9-cc98fab27480",
+   "name": "Early Reply Shape",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    660,
+    260
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "// STUB for Postgres fn_setting('AUTOMATION_ENABLED'). State lives in workflow static data, toggled via /webhook/test-control\nconst sd = $getWorkflowStaticData('global');\nconst on = sd.automation_enabled === undefined ? true : sd.automation_enabled;\nreturn [{json:{automation_on: on}}];"
+   },
+   "id": "5201483b-1af2-417f-892e-a0f76afdd5f3",
+   "name": "Kill Switch",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    660,
+    480
+   ],
+   "alwaysOutputData": true,
+   "onError": "continueRegularOutput",
+   "notes": "LOCAL-TEST STUB (was n8n-nodes-base.postgres)"
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "loose",
+      "version": 1
+     },
+     "conditions": [
+      {
+       "id": "001c25c8-5e26-4da0-bdcd-59922081bb45",
+       "leftValue": "={{ $json.automation_on === false }}",
+       "operator": {
+        "type": "boolean",
+        "operation": "true",
+        "singleValue": true
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "id": "9674b792-4d62-44ab-81a5-43edae7968e2",
+   "name": "Automation On?",
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2.2,
+   "position": [
+    880,
+    480
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "const p = $('Prepare & Guardrails').first().json;\nconst m = {en:\"The assistant is temporarily unavailable. A human agent will follow up.\", ar:\"المساعد غير متاح مؤقتاً. سيتواصل معك أحد موظفينا.\"};\nreturn [{json:{reply: m[p.language], flag:'kill_switch', thread_id:p.thread_id, language:p.language}}];"
+   },
+   "id": "3a0f9c27-83c8-42e3-9f85-a6e1e0ed3193",
+   "name": "Kill Switch Reply",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    1100,
+    600
+   ]
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "loose",
+      "version": 1
+     },
+     "conditions": [
+      {
+       "id": "b3a9bc08-cd16-4372-8724-dd72fa4ffc0b",
+       "leftValue": "={{ $('Prepare & Guardrails').first().json.language }}",
+       "rightValue": "ar",
+       "operator": {
+        "type": "string",
+        "operation": "equals"
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "id": "a1dd8fad-2301-4964-8961-db8e1c1b2976",
+   "name": "Arabic Input?",
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2.2,
+   "position": [
+    1100,
+    480
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "// STUB LLM: tiny phrase dictionary (NOT a real translation)\nconst q = $('Prepare & Guardrails').first().json.question;\nconst D = [\n [/سياسة الاسترجاع|الاسترجاع|ارجاع|إرجاع/, 'What is your return policy?'],\n [/الشحن/, 'How does shipping work?'],\n [/الضمان/, 'What is the warranty policy?'],\n [/لابتوب|لاب توب/, 'I want a laptop for study under 500 dollars'],\n [/سماعة|سماعات/, 'I want headphones under 100 dollars'],\n [/موبايل|هاتف/, 'I want a phone under 300 dollars'],\n];\nlet t = null; for (const [r,e] of D) if (r.test(q)) { t = e; break; }\nreturn [{json:{text: t || '[stub-translation] ' + q}}];"
+   },
+   "id": "de59f4f2-30b4-4b95-b66d-46f3e6694fa8",
+   "name": "Translate to English",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    1320,
+    560
+   ],
+   "onError": "continueRegularOutput",
+   "notes": "LOCAL-TEST STUB (was @n8n/n8n-nodes-langchain.chainLlm)"
+  },
+  {
+   "parameters": {
+    "jsCode": "// English-first: agents and the router always work on English text.\nconst p = $('Prepare & Guardrails').first().json;\nconst t = String($input.first().json.text || '').trim();\nconst question_en = (p.language === 'ar' && t) ? t : p.question;\nreturn [{ json: { ...p, question_en } }];"
+   },
+   "id": "506ebd44-65fa-4f4c-9d81-11c70e50ee14",
+   "name": "Apply English",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    1540,
+    480
+   ]
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "loose",
+      "version": 1
+     },
+     "conditions": [
+      {
+       "id": "3fc1bf4f-9e39-4736-89f3-a8350008314c",
+       "leftValue": "={{ $('Apply English').first().json.keywordAgent }}",
+       "operator": {
+        "type": "string",
+        "operation": "empty",
+        "singleValue": true
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "id": "be75fdd5-8585-493e-a04b-2ed185166e51",
+   "name": "Need LLM Router?",
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2.2,
+   "position": [
+    1760,
+    480
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "// STUB LLM router: crude heuristic returning the same JSON shape as the real router\nconst q = $('Apply English').first().json.question_en.toLowerCase();\nlet agent='rag', confidence=0.3;\nif (/(laptop|phone|headphone|keyboard|mouse|budget|dollars|\\$)/.test(q)) {agent='sales';confidence=0.8}\nelse if (/(return|refund|shipping|warranty|privacy|terms|policy)/.test(q)) {agent='rag';confidence=0.8}\nreturn [{json:{text: JSON.stringify({agent,confidence,reason:'stub heuristic'})}}];"
+   },
+   "id": "ff1e11c1-b417-49ac-b8ad-889bddf7375b",
+   "name": "LLM Router",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    1980,
+    380
+   ],
+   "onError": "continueRegularOutput",
+   "notes": "LOCAL-TEST STUB (was @n8n/n8n-nodes-langchain.chainLlm)"
+  },
+  {
+   "parameters": {
+    "jsCode": "const p = $('Apply English').first().json;\nconst MIN_CONFIDENCE = 0.5;\nlet agent = 'rag', confidence = 0, reason = 'fallback';\nif (p.keywordAgent) { agent = p.keywordAgent; confidence = 1; reason = p.routeReason; }\nelse {\n  // chainLlm returns the parsed object under output or text depending on version; accept both (or a JSON string)\n  const j = $input.first().json;\n  let o = null;\n  for (let c of [j.output, j.text, j, j.output && j.output.output]) {\n    if (typeof c === 'string') { const m = c.match(/\\{[\\s\\S]*\\}/); try { c = m ? JSON.parse(m[0]) : null; } catch (e) { c = null; } }\n    if (c && typeof c === 'object' && c.agent) { o = c; break; }\n  }\n  if (o && ['rag','sales'].includes(o.agent)) {\n    agent = o.agent; confidence = Number(o.confidence) || 0; reason = String(o.reason || '').slice(0,200);\n    if (confidence < MIN_CONFIDENCE) { agent = 'clarify'; reason = 'low confidence, asking the user'; }\n  } else { agent = p.lastAgent || 'rag'; }\n}\nconst sd = $getWorkflowStaticData('global'); sd.last = sd.last || {};\nif (agent === 'rag' || agent === 'sales') sd.last[p.thread_id] = agent;\nreturn [{ json: { ...p, agent, confidence, routeReason: reason } }];"
+   },
+   "id": "5eff2828-9e87-4e26-8fe3-7738b2d1979a",
+   "name": "Decide Route",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    2200,
+    480
+   ]
+  },
+  {
+   "parameters": {
+    "rules": {
+     "values": [
+      {
+       "conditions": {
+        "options": {
+         "caseSensitive": true,
+         "leftValue": "",
+         "typeValidation": "strict",
+         "version": 1
+        },
+        "conditions": [
+         {
+          "id": "9317afa9-5838-4b4d-b24d-da9e065ea506",
+          "leftValue": "={{ $json.agent }}",
+          "rightValue": "rag",
+          "operator": {
+           "type": "string",
+           "operation": "equals"
+          }
+         }
+        ],
+        "combinator": "and"
+       },
+       "renameOutput": true,
+       "outputKey": "rag"
+      },
+      {
+       "conditions": {
+        "options": {
+         "caseSensitive": true,
+         "leftValue": "",
+         "typeValidation": "strict",
+         "version": 1
+        },
+        "conditions": [
+         {
+          "id": "22b9a506-8cef-4776-ab55-394f51003cec",
+          "leftValue": "={{ $json.agent }}",
+          "rightValue": "sales",
+          "operator": {
+           "type": "string",
+           "operation": "equals"
+          }
+         }
+        ],
+        "combinator": "and"
+       },
+       "renameOutput": true,
+       "outputKey": "sales"
+      },
+      {
+       "conditions": {
+        "options": {
+         "caseSensitive": true,
+         "leftValue": "",
+         "typeValidation": "strict",
+         "version": 1
+        },
+        "conditions": [
+         {
+          "id": "a1a2437c-2986-4cc6-82a5-cac56c99bb3a",
+          "leftValue": "={{ $json.agent }}",
+          "rightValue": "clarify",
+          "operator": {
+           "type": "string",
+           "operation": "equals"
+          }
+         }
+        ],
+        "combinator": "and"
+       },
+       "renameOutput": true,
+       "outputKey": "clarify"
+      }
+     ]
+    },
+    "options": {
+     "fallbackOutput": "extra"
+    }
+   },
+   "id": "0ca5f39d-b50a-4deb-afcb-37a6d4c4b14e",
+   "name": "Switch Agent",
+   "type": "n8n-nodes-base.switch",
+   "typeVersion": 3.2,
+   "position": [
+    2420,
+    480
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "const p = $input.first().json;\nconst m = {en:'Do you want to buy something or ask about a policy?', ar:'هل تريد شراء منتج أم الاستفسار عن إحدى السياسات؟'};\nreturn [{json:{reply:m[p.language], flag:'clarify', thread_id:p.thread_id, language:p.language}}];"
+   },
+   "id": "b481d843-b4ad-4f6c-bd15-0b54365e06d1",
+   "name": "Clarify Reply",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    2640,
+    480
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "// STUB for LLM agent + Mongo vector store: keyword-overlap retrieval over 4 sample policy passages\nconst q = $('Decide Route').first().json.question_en.toLowerCase();\nconst P = [[\"Returns: items can be returned within 30 days of delivery in original condition. Refunds are issued to the original payment method within 7 business days after inspection.\", 1], [\"Shipping: standard shipping takes 3-5 business days and is free for orders over $50. Express shipping takes 1-2 business days for $15.\", 2], [\"Warranty: electronics carry a 12-month limited warranty covering manufacturing defects. Accidental damage is not covered.\", 3], [\"Privacy: we store only the data needed to process orders and never sell personal data to third parties.\", 4]];\nconst toks = q.match(/[a-z]+/g)||[]; const stop=new Set(['the','is','what','are','your','a','an','of','to','do','you','how','i','can','my','and','for','on','in','it']);\nconst scored = P.map(([t,pg])=>{const tl=t.toLowerCase();let s=0;for(const w of toks){if(!stop.has(w)&&w.length>2&&tl.includes(w))s++}return {t,pg,s}}).filter(x=>x.s>0).sort((a,b)=>b.s-a.s).slice(0,2);\nlet output;\nif (!scored.length) output = 'The policy documents do not cover this question.';\nelse output = scored[0].t + ' (page ' + scored[0].pg + ')';\nreturn [{json:{output, intermediateSteps: scored.map(x=>({observation: JSON.stringify({pageContent:x.t,metadata:{page:x.pg-1,loc:{pageNumber:x.pg}}})}))}}];"
+   },
+   "id": "f91780cf-288b-4b35-a66d-6dea9bc14e7f",
+   "name": "RAG AI Agent",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    2780,
+    -300
+   ],
+   "onError": "continueRegularOutput",
+   "notes": "LOCAL-TEST STUB (was @n8n/n8n-nodes-langchain.agent)"
+  },
+  {
+   "parameters": {
+    "jsCode": "// STUB evaluator: grounded+confident only if the agent actually retrieved a passage\nconst r = $('RAG AI Agent').first().json;\nconst has = (r.intermediateSteps||[]).length>0;\nreturn [{json:{output:{grounded:has, confidence: has?0.9:0.2, reason:'stub: '+(has?'passage retrieved':'no passage retrieved')}}}];"
+   },
+   "id": "c6a129a1-7fa1-41c6-b6e0-fec775c20bfe",
+   "name": "Confidence Evaluator",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    3100,
+    -300
+   ],
+   "onError": "continueRegularOutput",
+   "notes": "LOCAL-TEST STUB (was @n8n/n8n-nodes-langchain.chainLlm)"
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "loose",
+      "version": 2
+     },
+     "conditions": [
+      {
+       "id": "ba1374b6-da5f-5dad-90c1-9144385f0563",
+       "leftValue": "={{ Number($json.output?.confidence ?? 0) }}",
+       "rightValue": 0.6,
+       "operator": {
+        "type": "number",
+        "operation": "gte"
+       }
+      },
+      {
+       "id": "1ac728cb-3be1-5a76-a3d2-651aa131d8d5",
+       "leftValue": "={{ $json.output?.grounded === true }}",
+       "rightValue": "",
+       "operator": {
+        "type": "boolean",
+        "operation": "true",
+        "singleValue": true
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "id": "d6a82c5b-d461-4078-8360-8aadc960268c",
+   "name": "Confident Enough?",
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2.2,
+   "position": [
+    3420,
+    -300
+   ]
+  },
+  {
+   "parameters": {
+    "assignments": {
+     "assignments": [
+      {
+       "id": "aef5ab14-563e-5a5a-b371-aa081fd2f489",
+       "name": "output",
+       "value": "={{ $('RAG AI Agent').first().json.output }}",
+       "type": "string"
+      },
+      {
+       "id": "d2b4531a-652d-5485-bb03-deac8395af75",
+       "name": "confidence",
+       "value": "={{ Number($json.output?.confidence ?? 0) }}",
+       "type": "number"
+      }
+     ]
+    },
+    "options": {}
+   },
+   "id": "e7cca189-fe24-4f86-88fc-582a586622c6",
+   "name": "Approved Answer",
+   "type": "n8n-nodes-base.set",
+   "typeVersion": 3.4,
+   "position": [
+    3640,
+    -380
+   ]
+  },
+  {
+   "parameters": {
+    "assignments": {
+     "assignments": [
+      {
+       "id": "fdda4ff0-afd4-5068-a8ea-6bbf245ec552",
+       "name": "output",
+       "value": "I couldn't find a reliable answer to that in our policy documents. Could you rephrase the question, or would you like me to pass you to a human support agent?",
+       "type": "string"
+      },
+      {
+       "id": "43a5018e-3640-5c68-b963-341758b9eb48",
+       "name": "confidence",
+       "value": "={{ Number($json.output?.confidence ?? 0) }}",
+       "type": "number"
+      }
+     ]
+    },
+    "options": {}
+   },
+   "id": "05d43444-6235-4c5d-8909-970db5cf424e",
+   "name": "Safe Fallback",
+   "type": "n8n-nodes-base.set",
+   "typeVersion": 3.4,
+   "position": [
+    3640,
+    -220
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "const p = $('Decide Route').first().json;\nconst r = $input.first().json;\nreturn [{json:{raw:r, error:r.error||null, agent:'rag', thread_id:p.thread_id, language:p.language, flag:'routed'}}];"
+   },
+   "id": "b1e708d4-dfc4-4a67-93d3-fbf4283997b6",
+   "name": "Tag RAG",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    3860,
+    -300
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "const p = $('Decide Route').first().json;\nconst history = Array.isArray(p.chat_history) ? p.chat_history.slice(-15) : [];\nreturn [{ json: { message: p.question_en, thread_id: p.thread_id, language: 'en', history, turns: history.length, long_chat: history.length >= 10 } }];"
+   },
+   "id": "cbb8ccfe-ac02-4001-bb06-6c229c0a7485",
+   "name": "Sales Prepare",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    2700,
+    720
+   ]
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "loose",
+      "version": 1
+     },
+     "conditions": [
+      {
+       "id": "8b5894ff-803c-4a6b-a423-99e95b4728dd",
+       "leftValue": "={{ $json.long_chat }}",
+       "rightValue": "true",
+       "operator": {
+        "type": "boolean",
+        "operation": "true",
+        "singleValue": true
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "id": "9bca66d6-fcf6-44a3-ad13-e09594980730",
+   "name": "Long Chat?",
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2,
+   "position": [
+    2920,
+    720
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "const h = $('Sales Prepare').first().json.history;\nlet text = '';\nlet count = 0;\n\nif (Array.isArray(h)) {\n  count = h.length;\n  text = h.map(m => {\n    if (typeof m === 'string') return m;\n    const role = m.role || m.sender || m.type || 'unknown';\n    const content = m.content ?? m.text ?? m.message ?? JSON.stringify(m);\n    return `${role}: ${typeof content === 'string' ? content : JSON.stringify(content)}`;\n  }).join('\\n');\n} else if (typeof h === 'string') {\n  text = h;\n  count = h.split('\\n').filter(l => l.trim()).length;\n} else if (h) {\n  text = JSON.stringify(h);\n}\n\nif (!text.trim()) {\n  throw new Error('chat_history is empty or missing');\n}\n\nreturn [{ json: { chat_history_text: text, message_count: count } }];"
+   },
+   "id": "16e25bdf-e692-4e9e-bc35-97b1e167c2b8",
+   "name": "Decoder - Prepare History",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    3140,
+    600
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "// STUB decoder LLM: fixed heuristic diagnosis\nconst t=$json.chat_history_text.toLowerCase();\nconst price=/(expensive|too much|price|غالي)/.test(t);\nreturn [{json:{output:{frustration_score: price?7:3, main_objection: price?'Price above budget':'No clear objection', next_best_action: price?'PROPOSE_ALTERNATIVE':'ASK_OPEN_QUESTION', lead_status: price?'Warm':'Cold', summary:'stub line 1\\nstub line 2\\nstub line 3'}}}];"
+   },
+   "id": "84f90e0d-5714-4e09-b555-f8d6a1c4f975",
+   "name": "Decoder - Analyze Conversation",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    3360,
+    600
+   ],
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "onError": "continueRegularOutput",
+   "notes": "LOCAL-TEST STUB (was @n8n/n8n-nodes-langchain.chainLlm)"
+  },
+  {
+   "parameters": {
+    "jsCode": "const j = $input.first().json || {};\nconst out = j.output;\nif (j.error || !out || typeof out !== 'object') { return [{ json: { error: 'decoder_failed' } }]; }\nreturn [{ json: {\n  frustration_score: Number(out.frustration_score),\n  main_objection: out.main_objection,\n  next_best_action: out.next_best_action,\n  lead_status: out.lead_status,\n  summary: out.summary\n} }];"
+   },
+   "id": "ca55734a-f7bc-4d01-845a-c76a23582179",
+   "name": "Decoder - Format",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    3580,
+    600
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "const p = $('Sales Prepare').first().json;\nconst r = $input.first().json || {};\nlet a = r.analysis || r.output || r;\nif (typeof a === 'string') { try { a = JSON.parse(a); } catch (e) { a = { summary: a }; } }\nconst ok = a && !r.error && typeof a === 'object' && Object.keys(a).length;\nconst plan = ok ? 'Conversation analysis (from Silence Decoder): ' + JSON.stringify(a).slice(0, 1200) +\n  '\\nFields: frustration_score (1-10), main_objection, next_best_action (OFFER_DISCOUNT | PROPOSE_ALTERNATIVE | ASK_OPEN_QUESTION | CLOSE_DEAL), lead_status (Hot/Warm/Cold), summary. Soften tone if frustration is high; PROPOSE_ALTERNATIVE = search for a different product; ASK_OPEN_QUESTION = ask one question; CLOSE_DEAL = hand off to cart; never promise a discount that is not in tool data.' : '';\nreturn [{ json: { ...p, analysis: ok ? a : null, plan, lead_status: ok ? (a.lead_status || a.lead || null) : null } }];"
+   },
+   "id": "614f834e-5743-4cd5-bc86-dd794cdaac18",
+   "name": "Merge Analysis",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    3800,
+    660
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "const p = $input.first().json;\nreturn [{ json: { ...p, analysis: null, plan: '', lead_status: null } }];"
+   },
+   "id": "41c97427-5b3c-4230-aac7-df703fc5fa85",
+   "name": "No Analysis",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    3360,
+    960
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "// STUB for LLM agent + Postgres tools: in-memory catalog, budget parsing, stock check (no LLM)\nconst CAT = [[\"P100\", \"Acer Aspire Study Laptop 15\", 449, \"laptop\", 5], [\"P101\", \"HP 14 Budget Laptop\", 379, \"laptop\", 0], [\"P102\", \"Lenovo ThinkPad E14\", 689, \"laptop\", 3], [\"P103\", \"ASUS Zenbook 14\", 899, \"laptop\", 2], [\"P200\", \"Sony WH-CH520 Headphones\", 59, \"headphones\", 12], [\"P201\", \"JBL Tune 760NC Headphones\", 99, \"headphones\", 7], [\"P202\", \"Bose QC45 Headphones\", 329, \"headphones\", 4], [\"P300\", \"Samsung Galaxy A15\", 199, \"phone\", 9], [\"P301\", \"iPhone 13 (refurb)\", 429, \"phone\", 3]].map(([sku,name,price,cat,stock])=>({sku,name,price,cat,stock}));\nconst msg = String($json.message||'').toLowerCase();\nconst m = msg.match(/(?:under|below|less than|max|up to|\\$)\\s*\\$?\\s*(\\d+)/) || msg.match(/(\\d+)\\s*(?:dollars|usd|\\$)/);\nconst budget = m ? Number(m[1]) : null;\nconst cat = [['laptop','laptop'],['headphone','headphones'],['phone','phone']].find(([k])=>msg.includes(k));\nif (!cat) return [{json:{output:'What are you looking for, and what is your budget?'}}];\nif (budget===null) return [{json:{output:'What is your budget for the '+cat[1]+'?'}}];\nconst inb = CAT.filter(p=>p.cat===cat[1]&&p.price<=budget);\nconst avail = inb.filter(p=>p.stock>0).sort((a,b)=>b.price-a.price).slice(0,3);\nconst oos = inb.filter(p=>p.stock===0);\nlet out;\nif (!avail.length) out = 'I could not find any in-stock '+cat[1]+' under $'+budget+'.';\nelse out = 'Options under $'+budget+':\\n'+avail.map((p,i)=>(i+1)+'. '+p.name+' ('+p.sku+') - $'+p.price+' - '+p.stock+' in stock').join('\\n');\nif (oos.length) out += '\\nOut of stock: '+oos.map(p=>p.name).join(', ');\nreturn [{json:{output:out}}];"
+   },
+   "id": "21ea92f3-6987-4fe6-8031-bf957426a447",
+   "name": "Sales AI Agent",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    4040,
+    780
+   ],
+   "onError": "continueRegularOutput",
+   "notes": "LOCAL-TEST STUB (was @n8n/n8n-nodes-langchain.agent)"
+  },
+  {
+   "parameters": {
+    "jsCode": "let ctx = {};\ntry { ctx = $('Merge Analysis').first().json; } catch (e) { ctx = {}; }\nif (!ctx || !ctx.thread_id) { try { ctx = $('No Analysis').first().json; } catch (e) { ctx = {}; } }\nconst j = $input.first().json || {};\nconst out = j.error ? '' : String(j.output || '').trim();\nreturn [{ json: { output: out || 'Sorry, I could not find a suitable product right now. Would you like me to connect you with a human agent?', agent: 'sales', thread_id: ctx.thread_id || null, lead_status: ctx.lead_status || null, analysis: ctx.analysis || null, error: j.error ? String(j.error.message || j.error) : null } }];"
+   },
+   "id": "f76aeee1-06ae-4761-8bb3-f860cfef6aab",
+   "name": "Sales Format",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    4300,
+    780
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "const p = $('Decide Route').first().json;\nconst r = $input.first().json;\nreturn [{json:{raw:r, error:r.error||null, agent:'sales', thread_id:p.thread_id, language:p.language, flag:'routed'}}];"
+   },
+   "id": "023984e7-6935-4c6a-95fd-cf40d5f38bbb",
+   "name": "Tag Sales",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    4520,
+    780
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "const p = $('Decide Route').first().json;\nconst r = $input.first().json.raw || {};\nconst pick = r.output ?? r.text ?? r.response ?? r.answer ?? r.message ?? (r.data && (r.data.output || r.data.text));\nlet reply = typeof pick === 'string' ? pick : (Array.isArray(pick) ? pick.map(x => typeof x === 'string' ? x : (x.text||'')).join('\\n') : '');\nif ($input.first().json.error) reply = '';\nreturn [{ json: { reply: String(reply || '').trim(), agent: p.agent, flag: 'routed', thread_id: p.thread_id, language: p.language, lead_status: r.lead_status || null } }];"
+   },
+   "id": "9772c5ae-06a9-4e9a-8e48-7d2d15b8bb0d",
+   "name": "Extract Reply",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    4800,
+    280
+   ]
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "loose",
+      "version": 1
+     },
+     "conditions": [
+      {
+       "id": "0eb5d9b6-55c5-42ea-b442-578ba601373c",
+       "leftValue": "={{ $json.language }}",
+       "rightValue": "ar",
+       "operator": {
+        "type": "string",
+        "operation": "equals"
+       }
+      },
+      {
+       "id": "f3b91d77-099c-4b62-bae5-21f46fcab085",
+       "leftValue": "={{ $json.reply }}",
+       "operator": {
+        "type": "string",
+        "operation": "notEmpty",
+        "singleValue": true
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "id": "4373f87d-7a3c-4917-bfc0-a52289fd6899",
+   "name": "Arabic Reply?",
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2.2,
+   "position": [
+    5020,
+    280
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "// STUB LLM: phrase map for a few known replies, else marks the English text (NOT a real translation)\nconst r=String($json.reply||'');\nif (/return/i.test(r)&&/30 days/.test(r)) return [{json:{text:'يمكن إرجاع المنتجات خلال 30 يوماً من التسليم بحالتها الأصلية، ويتم الاسترداد خلال 7 أيام عمل. (ترجمة وهمية للاختبار)'}}];\nreturn [{json:{text:'[stub-ar] '+r}}];"
+   },
+   "id": "e6aac293-b934-4c91-a724-87906f1bc8e1",
+   "name": "Translate to Arabic",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    5240,
+    200
+   ],
+   "onError": "continueRegularOutput",
+   "notes": "LOCAL-TEST STUB (was @n8n/n8n-nodes-langchain.chainLlm)"
+  },
+  {
+   "parameters": {
+    "jsCode": "// Keep the English reply if translation failed.\nconst p = $('Extract Reply').first().json;\nconst t = String($input.first().json.text || '').trim();\nreturn [{ json: { ...p, reply: t || p.reply } }];"
+   },
+   "id": "de2ed5aa-f750-476d-bb6e-241414c0d7c2",
+   "name": "Apply Arabic",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    5460,
+    200
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "const FALLBACK = {en:'Sorry, I could not get an answer right now. Please try again.', ar:'عذراً، لم أتمكن من الحصول على إجابة الآن. حاول مرة أخرى.'};\nconst item = $input.first().json;\nconst lang = item.language || 'en';\nlet reply = item.reply;\nif (reply === undefined) {\n  const r = item.raw || {};\n  const pick = r.output ?? r.text ?? r.response ?? r.answer ?? r.message ?? (r.data && (r.data.output || r.data.text));\n  reply = typeof pick === 'string' ? pick : (Array.isArray(pick) ? pick.map(x => typeof x === 'string' ? x : (x.text||'')).join('\\n') : '');\n  if (item.error) reply = '';\n}\nreply = String(reply || '').trim();\n// ---- Output guard: never let prompts / keys / internal markers out ----\nconst LEAK = [/<customer_message>/i, /you are a router/i, /system\\s*prompt/i, /\\bgsk_[A-Za-z0-9]{10,}/, /\\bAIza[0-9A-Za-z_-]{20,}/, /\\bsk-[A-Za-z0-9]{16,}/, /\\bnvapi-[A-Za-z0-9_-]{10,}/,\n              /mongodb(\\+srv)?:\\/\\/[^\\s]+/i, /postgres(ql)?:\\/\\/[^\\s]+/i, /AUTOMATION_ENABLED/, /fn_setting/];\nlet blockedOutput = false;\nif (LEAK.some(r => r.test(reply))) { reply = ''; blockedOutput = true; }\nif (!reply) reply = FALLBACK[lang];\nif (reply.length > 4000) reply = reply.slice(0, 4000);\nconst INTENT = { blocked: ['off_topic', 'all_rejected'], handover: ['escalation_request', 'human_review'], clarify: ['ambiguous', 'auto_send'], empty: ['ambiguous', 'all_rejected'], kill_switch: ['ambiguous', 'human_review'] };\nlet intent = 'ambiguous', outcome = 'auto_send';\nif (INTENT[item.flag]) { [intent, outcome] = INTENT[item.flag]; }\nelse if (item.agent === 'rag') { intent = 'policy_question'; }\nelse if (item.agent === 'sales') { intent = 'purchase_intent'; }\nif (blockedOutput) outcome = 'human_review';\nreturn [{ json: { reply, agent: item.agent || null, flag: item.flag || null, thread_id: item.thread_id, language: lang, lead_status: item.lead_status || null, output_blocked: blockedOutput, intent, outcome, ts: new Date().toISOString() } }];"
+   },
+   "id": "81ad80ad-164c-452b-bae5-d856c03bdb00",
+   "name": "Output Guard",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    5680,
+    400
+   ]
+  },
+  {
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "name": "Audit Log",
+   "parameters": {
+    "jsCode": "// STUB for Postgres INSERT into conversation_turn_audit: appends to static data, viewable at /webhook/test-audit\nconst sd=$getWorkflowStaticData('global'); sd.audit=sd.audit||[];\nconst j=$input.first().json;\nsd.audit.push({thread_id:j.thread_id,intent:j.intent,outcome:j.outcome,flag:j.flag,agent:j.agent,ts:j.ts});\nsd.audit=sd.audit.slice(-200);\nreturn [{json:{id:sd.audit.length}}];"
+   },
+   "position": [
+    5900,
+    400
+   ],
+   "id": "4d8c1268-d981-4bd4-b37f-60d8fe4de94c",
+   "onError": "continueRegularOutput",
+   "alwaysOutputData": true,
+   "notes": "LOCAL-TEST STUB (was n8n-nodes-base.postgres)"
+  },
+  {
+   "parameters": {
+    "respondWith": "json",
+    "responseBody": "={{ JSON.stringify({ reply: $('Output Guard').first().json.reply, agent: $('Output Guard').first().json.agent, flag: $('Output Guard').first().json.flag, thread_id: $('Output Guard').first().json.thread_id, lead_status: $('Output Guard').first().json.lead_status }) }}",
+    "options": {}
+   },
+   "id": "901266fd-d2fa-47b2-83ef-dae41d164441",
+   "name": "Respond",
+   "type": "n8n-nodes-base.respondToWebhook",
+   "typeVersion": 1.1,
+   "position": [
+    6120,
+    400
+   ]
+  },
+  {
+   "parameters": {
+    "rule": {
+     "interval": [
+      {
+       "field": "hours",
+       "hoursInterval": 1
+      }
+     ]
+    }
+   },
+   "id": "8266829d-c267-4b79-b929-5a24ae9a16b7",
+   "name": "Hourly Trigger",
+   "type": "n8n-nodes-base.scheduleTrigger",
+   "typeVersion": 1.2,
+   "position": [
+    2700,
+    1500
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "return [{json:{stub:true, note:'cost guard not run locally'}}];"
+   },
+   "id": "2cfccef8-77fe-4222-a12b-f49f84a7486c",
+   "name": "Run Cost Guard",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    2920,
+    1500
+   ],
+   "notes": "LOCAL-TEST STUB (was n8n-nodes-base.postgres)"
+  },
+  {
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2.2,
+   "name": "Slack Configured?",
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "loose",
+      "version": 1
+     },
+     "conditions": [
+      {
+       "id": "c67be55b-47ee-4ccf-9f17-4482bf6f1cc0",
+       "leftValue": "={{ $env.SLACK_WEBHOOK_URL || \"\" }}",
+       "operator": {
+        "type": "string",
+        "operation": "notEmpty",
+        "singleValue": true
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "position": [
+    3140,
+    1500
+   ],
+   "id": "2ebac36e-095f-4b85-a897-a8ba557229e7"
+  },
+  {
+   "parameters": {
+    "method": "POST",
+    "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+    "sendBody": true,
+    "specifyBody": "json",
+    "jsonBody": "={{ JSON.stringify({ text: ($json.out_level === 'kill' ? ':octagonal_sign: *KILL SWITCH ACTIVATED*' : ':warning: *AI cost warning*') + '\\nDaily AI cost: $' + Number($json.out_total_cost).toFixed(2) + ' (threshold $' + Number($json.out_threshold).toFixed(2) + ')\\n' + $json.out_action }) }}",
+    "options": {}
+   },
+   "id": "efe27455-b7ec-46db-9129-dc91f1eaf004",
+   "name": "Notify Slack",
+   "type": "n8n-nodes-base.httpRequest",
+   "typeVersion": 4.2,
+   "position": [
+    3360,
+    1440
+   ]
+  },
+  {
+   "type": "n8n-nodes-base.stickyNote",
+   "typeVersion": 1,
+   "name": "Note - Cost Guard",
+   "parameters": {
+    "width": 900,
+    "height": 220,
+    "color": 6,
+    "content": "## Cost Guard (was WF-05)\nEvery hour: SELECT * FROM run_cost_guard(). Above the warn threshold -> one Slack alert; above the kill threshold -> AUTOMATION_ENABLED = false in system_settings (the chat flow checks it in 'Kill Switch'). Slack is optional: with SLACK_WEBHOOK_URL empty the alert step is skipped, the kill switch still works."
+   },
+   "position": [
+    2700,
+    1240
+   ],
+   "id": "7ffa131f-d7fc-4d72-8bf6-0b5cf85d88f5"
+  },
+  {
+   "parameters": {
+    "httpMethod": "GET",
+    "path": "test-control",
+    "responseMode": "responseNode",
+    "options": {}
+   },
+   "id": "9956628c-d514-415f-ba28-afb0fde7495d",
+   "name": "Test Control Hook",
+   "type": "n8n-nodes-base.webhook",
+   "typeVersion": 2,
+   "position": [
+    0,
+    900
+   ],
+   "webhookId": "346a9fb4-bf83-4b23-86e1-490eeb8b639b"
+  },
+  {
+   "parameters": {
+    "httpMethod": "GET",
+    "path": "test-audit",
+    "responseMode": "responseNode",
+    "options": {}
+   },
+   "id": "6950c746-03bd-496b-a1a6-cf77f9523a63",
+   "name": "Test Audit Hook",
+   "type": "n8n-nodes-base.webhook",
+   "typeVersion": 2,
+   "position": [
+    0,
+    1100
+   ],
+   "webhookId": "53845cbc-c1ac-41d2-a324-873da71d4f4e"
+  },
+  {
+   "parameters": {
+    "jsCode": "const sd=$getWorkflowStaticData('global');\nconst e=String($json.query.enabled);\nsd.automation_enabled = (e!=='false');\nreturn [{json:{automation_enabled:sd.automation_enabled}}];"
+   },
+   "id": "815d31ca-7fc3-48d5-ab03-8ca06cc94821",
+   "name": "Set Kill Switch",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    250,
+    900
+   ]
+  },
+  {
+   "parameters": {
+    "jsCode": "const sd=$getWorkflowStaticData('global');\nreturn [{json:{audit:sd.audit||[]}}];"
+   },
+   "id": "d2dffb72-7586-4b5d-882a-2cf049684179",
+   "name": "Read Audit",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    250,
+    1100
+   ]
+  },
+  {
+   "parameters": {
+    "respondWith": "allIncomingItems",
+    "options": {}
+   },
+   "id": "48f3c35d-c73e-46ee-9ccc-be3ed8b9908f",
+   "name": "Respond Control",
+   "type": "n8n-nodes-base.respondToWebhook",
+   "typeVersion": 1.1,
+   "position": [
+    500,
+    900
+   ]
+  },
+  {
+   "parameters": {
+    "respondWith": "allIncomingItems",
+    "options": {}
+   },
+   "id": "73880380-a0fd-4b6e-a090-60531c333c1e",
+   "name": "Respond Audit",
+   "type": "n8n-nodes-base.respondToWebhook",
+   "typeVersion": 1.1,
+   "position": [
+    500,
+    1100
+   ]
+  }
+ ],
+ "connections": {
+  "Webhook": {
+   "main": [
+    [
+     {
+      "node": "Prepare & Guardrails",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Prepare & Guardrails": {
+   "main": [
+    [
+     {
+      "node": "Early Reply?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Early Reply?": {
+   "main": [
+    [
+     {
+      "node": "Early Reply Shape",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Kill Switch",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Kill Switch": {
+   "main": [
+    [
+     {
+      "node": "Automation On?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Automation On?": {
+   "main": [
+    [
+     {
+      "node": "Kill Switch Reply",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Arabic Input?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Arabic Input?": {
+   "main": [
+    [
+     {
+      "node": "Translate to English",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Apply English",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Translate to English": {
+   "main": [
+    [
+     {
+      "node": "Apply English",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Apply English": {
+   "main": [
+    [
+     {
+      "node": "Need LLM Router?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Need LLM Router?": {
+   "main": [
+    [
+     {
+      "node": "LLM Router",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Decide Route",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "LLM Router": {
+   "main": [
+    [
+     {
+      "node": "Decide Route",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Decide Route": {
+   "main": [
+    [
+     {
+      "node": "Switch Agent",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Switch Agent": {
+   "main": [
+    [
+     {
+      "node": "RAG AI Agent",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Sales Prepare",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Clarify Reply",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "RAG AI Agent",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "RAG AI Agent": {
+   "main": [
+    [
+     {
+      "node": "Confidence Evaluator",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Confidence Evaluator": {
+   "main": [
+    [
+     {
+      "node": "Confident Enough?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Confident Enough?": {
+   "main": [
+    [
+     {
+      "node": "Approved Answer",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Safe Fallback",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Approved Answer": {
+   "main": [
+    [
+     {
+      "node": "Tag RAG",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Safe Fallback": {
+   "main": [
+    [
+     {
+      "node": "Tag RAG",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Sales Prepare": {
+   "main": [
+    [
+     {
+      "node": "Long Chat?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Long Chat?": {
+   "main": [
+    [
+     {
+      "node": "Decoder - Prepare History",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "No Analysis",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Decoder - Prepare History": {
+   "main": [
+    [
+     {
+      "node": "Decoder - Analyze Conversation",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Decoder - Analyze Conversation": {
+   "main": [
+    [
+     {
+      "node": "Decoder - Format",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Decoder - Format": {
+   "main": [
+    [
+     {
+      "node": "Merge Analysis",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Merge Analysis": {
+   "main": [
+    [
+     {
+      "node": "Sales AI Agent",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "No Analysis": {
+   "main": [
+    [
+     {
+      "node": "Sales AI Agent",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Sales AI Agent": {
+   "main": [
+    [
+     {
+      "node": "Sales Format",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Sales Format": {
+   "main": [
+    [
+     {
+      "node": "Tag Sales",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Tag RAG": {
+   "main": [
+    [
+     {
+      "node": "Extract Reply",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Tag Sales": {
+   "main": [
+    [
+     {
+      "node": "Extract Reply",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Extract Reply": {
+   "main": [
+    [
+     {
+      "node": "Arabic Reply?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Arabic Reply?": {
+   "main": [
+    [
+     {
+      "node": "Translate to Arabic",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Output Guard",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Translate to Arabic": {
+   "main": [
+    [
+     {
+      "node": "Apply Arabic",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Apply Arabic": {
+   "main": [
+    [
+     {
+      "node": "Output Guard",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Early Reply Shape": {
+   "main": [
+    [
+     {
+      "node": "Output Guard",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Kill Switch Reply": {
+   "main": [
+    [
+     {
+      "node": "Output Guard",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Clarify Reply": {
+   "main": [
+    [
+     {
+      "node": "Output Guard",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Output Guard": {
+   "main": [
+    [
+     {
+      "node": "Audit Log",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Audit Log": {
+   "main": [
+    [
+     {
+      "node": "Respond",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Hourly Trigger": {
+   "main": [
+    [
+     {
+      "node": "Run Cost Guard",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Run Cost Guard": {
+   "main": [
+    [
+     {
+      "node": "Slack Configured?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Slack Configured?": {
+   "main": [
+    [
+     {
+      "node": "Notify Slack",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Test Control Hook": {
+   "main": [
+    [
+     {
+      "node": "Set Kill Switch",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Set Kill Switch": {
+   "main": [
+    [
+     {
+      "node": "Respond Control",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Test Audit Hook": {
+   "main": [
+    [
+     {
+      "node": "Read Audit",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Read Audit": {
+   "main": [
+    [
+     {
+      "node": "Respond Audit",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  }
+ },
+ "pinData": {},
+ "active": false,
+ "settings": {
+  "executionOrder": "v1",
+  "binaryMode": "separate"
+ },
+ "tags": []
+}
